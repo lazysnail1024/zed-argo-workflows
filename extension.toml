@@ -22,6 +22,6 @@ args = ["version", "--json"]
 [[capabilities]]
 kind = "download_file"
 host = "github.com"
-path = ["lazysnail1024", "zed-argo-workflows", "releases", "download", "**"]
+path = ["lazysnail1024", "argo-workflows-lsp", "releases", "download", "**"]
 
 # Adapter alpha.6 pins the independently released native alpha.5.

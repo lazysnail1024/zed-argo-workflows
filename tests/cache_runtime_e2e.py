@@ -215,7 +215,7 @@ def main():
         platform = f"{system}-amd64"
         version = (ROOT / "native-server-version").read_text().strip()
         asset = f"argo-workflows-ls-{version}-{platform}" + (".exe" if os.name == "nt" else "")
-        base = f"https://github.com/lazysnail1024/zed-argo-workflows/releases/download/v{version}"
+        base = f"https://github.com/lazysnail1024/argo-workflows-lsp/releases/download/v{version}"
         report.update({"platform": platform, "nativeVersion": version, "wasmtimeVersion": RUNTIME_VERSION})
         report["sourceCommit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         report["sourceStatus"] = subprocess.check_output(["git", "status", "--porcelain", "--", "."], cwd=ROOT, text=True)

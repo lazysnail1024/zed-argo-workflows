@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Black-box file-install acceptance using the immutable, public Zed adapter Release.
+"""Black-box file-install acceptance for the standalone Argo Workflows Zed adapter.
 
-This does not start Zed or claim GUI/LSP activation acceptance.
+Supports both online public GitHub Release verification and --assets-dir
+candidate verification. Does not start Zed or claim GUI/LSP acceptance.
 """
 import argparse
 import hashlib
@@ -27,10 +28,20 @@ IS_WINDOWS = sys.platform == "win32"
 SCRIPT = ROOT / ("install.ps1" if IS_WINDOWS else "install.sh")
 
 
+def execution_identity():
+    tested_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    return {
+        "repository": os.environ.get("GITHUB_REPOSITORY", REPO),
+        "testedSHA": tested_sha,
+        "runID": os.environ.get("GITHUB_RUN_ID", "local"),
+        "attempt": os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
+    }
+
+
 def download(version, output):
     output.mkdir(parents=True)
     name = f"{REPO.split('/')[-1]}-{version}.zip"
-    base = f"https://github.com/{REPO}/releases/download/zed-v{version}"
+    base = f"https://github.com/{REPO}/releases/download/v{version}"
     for asset in ("SHA256SUMS", name):
         request = urllib.request.Request(f"{base}/{asset}", headers={"User-Agent": "zed-install-e2e"})
         with urllib.request.urlopen(request, timeout=120) as response:
@@ -53,24 +64,39 @@ def check_identity(folder, version):
     assert manifest["extensionId"] == ID and manifest["version"] == version
     assert (folder / "extension.wasm").stat().st_size > 1000
     assert (folder / "extension.toml").is_file()
+    for name, digest in manifest["files"].items():
+        path = folder / name
+        assert path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest, (
+            "Installed payload differs: " + name
+        )
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--report", type=Path)
-    parser.add_argument("--source-commit", help="Require the current published candidate source")
+    parser.add_argument("--source-commit", help="Require the current candidate or published source commit")
     parser.add_argument("--version", default=SOURCE_VERSION,
-                        help="Exact published adapter fixture; defaults to the source version, never falls back")
+                        help="Exact adapter version; defaults to the source version, never falls back")
+    parser.add_argument("--assets-dir", type=Path,
+                        help="Verify a local candidate package directory instead of downloading a published GitHub Release")
     args = parser.parse_args()
     version = args.version
     archive_name = f"{REPO.split('/')[-1]}-{version}.zip"
-    sys.path.insert(0, str(ROOT.parents[1] / 'tests/ci'))
-    from control import identity as execution_identity
+    mode = "candidate-assets" if args.assets_dir is not None else "published-release"
     cases = []
-    report = {"executionIdentity": execution_identity(), "testSha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "installerSha256": hashlib.sha256(SCRIPT.read_bytes()).hexdigest(), "repository": REPO, "sourceAdapterVersion": SOURCE_VERSION,
-              "exercisedReleaseVersion": version, "platform": sys.platform,
-              "scope": "filesystem-only with explicit released fixture; candidate package tested separately; Zed GUI not launched",
-              "passed": False, "cases": cases}
+    report = {
+        "executionIdentity": execution_identity(),
+        "testSha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "installerSha256": hashlib.sha256(SCRIPT.read_bytes()).hexdigest(),
+        "repository": REPO,
+        "mode": mode,
+        "sourceAdapterVersion": SOURCE_VERSION,
+        "exercisedReleaseVersion": version,
+        "platform": sys.platform,
+        "scope": "filesystem-only; Zed GUI not launched",
+        "passed": False,
+        "cases": cases,
+    }
 
     def save_report():
         if args.report:
@@ -79,8 +105,10 @@ def main():
 
     save_report()
     shell_defaults = re.findall(r"(?m)^version=([^\r\n]+)$", (ROOT / "install.sh").read_text())
-    powershell_defaults = re.findall(r"(?m)^\s*\[string\]\$Version\s*=\s*'([^']+)',\s*$",
-                                    (ROOT / "install.ps1").read_text())
+    powershell_defaults = re.findall(
+        r"(?m)^\s*\[string\]\$Version\s*=\s*'([^']+)',\s*$",
+        (ROOT / "install.ps1").read_text(),
+    )
     assert shell_defaults == [SOURCE_VERSION], "Shell installer default differs from source adapter version"
     assert powershell_defaults == [SOURCE_VERSION], "PowerShell installer default differs from source adapter version"
     report["installerDefaultsMatchSource"] = True
@@ -116,32 +144,49 @@ def main():
             result = subprocess.run(command, env=process_env, capture_output=True, text=True,
                                     timeout=240)
             successful = result.returncode == 0
-            cases.append({"case": label, "exitCode": result.returncode,
-                          "requestedVersion": requested_version,
-                          "expectedSuccess": expected_success,
-                          "output": (result.stdout + result.stderr)[-800:]})
+            cases.append({
+                "case": label, "exitCode": result.returncode,
+                "requestedVersion": requested_version,
+                "expectedSuccess": expected_success,
+                "output": (result.stdout + result.stderr)[-800:],
+            })
             save_report()
             assert successful == expected_success, f"{label}: {result.stdout}\n{result.stderr}"
             assert not list(state_dir.glob(f".{ID}.install.*")), f"{label}: staging was not cleaned"
             assert sorted(p.name for p in installed.iterdir()) == [ID], (
-                f"{label}: backup or staging leaked into Zed's installed directory")
+                f"{label}: backup or staging leaked into Zed's installed directory"
+            )
             return result
 
-        def opts(assets):
-            return (["-AssetsDir", str(assets)] if IS_WINDOWS else
-                    ["--assets-dir", str(assets)])
+        def opts(assets_path):
+            return (["-AssetsDir", str(assets_path)] if IS_WINDOWS else
+                    ["--assets-dir", str(assets_path)])
 
         def rollback():
             return ("-Rollback",) if IS_WINDOWS else ("--rollback",)
 
-        # Exercise the actual online download path (shell curl / Windows Invoke-WebRequest).
-        run("online-real-release")
+        assets = root / "actual release assets"
+        if args.assets_dir is not None:
+            candidate_dir = args.assets_dir.resolve()
+            assets.mkdir(parents=True)
+            for asset in ("SHA256SUMS", archive_name):
+                shutil.copyfile(candidate_dir / asset, assets / asset)
+            run("initial-offline-install", *opts(assets))
+        else:
+            # Exercise the actual online download path (shell curl / Windows Invoke-WebRequest).
+            run("online-real-release")
+            download(version, assets)
+
         check_identity(target, version)
         if args.source_commit:
             installed_manifest = json.loads((target / "MANIFEST.json").read_text())
-            assert installed_manifest["sourceCommit"] == args.source_commit, "Installed source differs from release workflow"
+            assert installed_manifest["sourceCommit"] == args.source_commit, (
+                "Installed source differs from release workflow"
+            )
             assert version == SOURCE_VERSION, "Current publication version differs from checkout"
-            assert installed_manifest["nativeServerVersion"] == (ROOT / "native-server-version").read_text().strip(), "Installed native pin differs from source"
+            assert installed_manifest["nativeServerVersion"] == (ROOT / "native-server-version").read_text().strip(), (
+                "Installed native pin differs from source"
+            )
             report["sourceCommit"] = args.source_commit
             report["installedManifest"] = installed_manifest
             save_report()
@@ -151,30 +196,15 @@ def main():
         run("no-backup-rollback-refused", *rollback(), expected_success=False)
         assert snapshot(target) == original
 
-        # Local fixtures contain the unchanged downloaded public release assets;
-        # only negative cases modify copies under this isolated test directory.
-        assets = root / "actual release assets"
-        download(version, assets)
         result = run("idempotent-reinstall", *opts(assets))
         assert "Already installed" in result.stdout, (
             f"Idempotence was not detected: {result.stdout!r} {result.stderr!r}; "
-            f"same tree: {snapshot(target) == original}; backup: {previous.exists()}")
+            f"same tree: {snapshot(target) == original}; backup: {previous.exists()}"
+        )
         assert snapshot(target) == original and not previous.exists()
         assert (target / "extension.wasm").stat().st_mtime_ns == original_timestamp
 
-        # Argo CD has a published alpha.1 to exercise a *real* release upgrade.
-        # Workflows has no earlier Zed Release, so simulate an old installation
-        # by adding a legacy file to a copy of the actual alpha.1 tree.
-        if ID == "argocd-lsp":
-            older_version = "0.0.1-alpha.1"
-            older_assets = root / "older real release assets"
-            download(older_version, older_assets)
-            options = (["-Version", older_version] if IS_WINDOWS else
-                       ["--version", older_version])
-            run("install-real-older-release", *options, *opts(older_assets))
-            check_identity(target, older_version)
-        else:
-            (target / "old-adapter-marker.txt").write_text("previous install\n")
+        (target / "old-adapter-marker.txt").write_text("previous install\n")
         old = snapshot(target)
         run("upgrade-and-retain-backup", *opts(assets))
         assert snapshot(target) == original and snapshot(previous) == old
@@ -266,7 +296,7 @@ def main():
 
     report["passed"] = True
     save_report()
-    print(f"PASS {REPO}: source adapter {SOURCE_VERSION}, released fixture {version}; "
+    print(f"PASS {REPO} ({mode}): source adapter {SOURCE_VERSION}, exercised {version}; "
           f"{len(cases)} isolated filesystem acceptance cases on {sys.platform}")
 
 

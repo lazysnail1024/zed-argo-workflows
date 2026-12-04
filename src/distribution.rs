@@ -38,7 +38,7 @@ fn valid_release_version(version: &str) -> bool {
 }
 pub const MAX_BINARY: u64 = 128 * 1024 * 1024;
 pub const MAX_CHECKSUMS: u64 = 64 * 1024;
-const REPOSITORY: &str = "https://github.com/lazysnail1024/zed-argo-workflows";
+const REPOSITORY: &str = "https://github.com/lazysnail1024/argo-workflows-lsp";
 const COMPLETE: &str = ".complete";
 static ATTEMPT: AtomicU64 = AtomicU64::new(0);
 
