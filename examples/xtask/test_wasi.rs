@@ -1,689 +1,254 @@
-use crate::package::{sha256_hex, NATIVE_OWNER, NATIVE_REPO, SERVER_ID};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use crate::package::*;
+use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Barrier};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 const RUNTIME_VERSION: &str = "48.0.7";
-const LINUX_WASMTIME_SHA256: &str =
-    "2192e2b5b911dc42321b9eac2b7f1f0b0d03356058c1e2b2c2b892625bdd0f45";
-const WINDOWS_WASMTIME_SHA256: &str =
-    "23b43be8720d8fed20caee24d78104c9093717b90f2b4b0bdd171b6dd7f224af";
+const LINUX_SHA: &str = "2192e2b5b911dc42321b9eac2b7f1f0b0d03356058c1e2b2c2b892625bdd0f45";
+const WINDOWS_SHA: &str = "23b43be8720d8fed20caee24d78104c9093717b90f2b4b0bdd171b6dd7f224af";
 const TEST_CASE: &str = "distribution::tests::runtime::wasi_cache_runtime";
 const PREFIX: &str = "ARGO_CACHE_HOST:";
-
+type P = *mut c_void;
+type Bar = Option<Arc<Barrier>>;
 #[cfg(windows)]
-mod win_locks {
-    use std::collections::HashMap;
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
-
-    type Handle = *mut std::ffi::c_void;
-    const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const FILE_SHARE_READ_WRITE: u32 = 3; // denies FILE_SHARE_DELETE
-    const OPEN_EXISTING: u32 = 3;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateFileW(
-            lp_file_name: *const u16,
-            dw_desired_access: u32,
-            dw_share_mode: u32,
-            lp_security_attributes: *mut std::ffi::c_void,
-            dw_creation_disposition: u32,
-            dw_flags_and_attributes: u32,
-            h_template_file: Handle,
-        ) -> Handle;
-        fn CloseHandle(h_object: Handle) -> i32;
-    }
-
-    pub struct DeleteLocks {
-        handles: HashMap<PathBuf, Handle>,
-    }
-
-    impl DeleteLocks {
-        pub fn new() -> Self {
-            Self {
-                handles: HashMap::new(),
-            }
-        }
-
-        pub fn hold(&mut self, path: &Path) -> Result<(), String> {
-            let mut items = Vec::new();
-            if let Some(parent) = path.parent() {
-                items.push(parent.to_path_buf());
-            }
-            items.push(path.to_path_buf());
-            for item in items {
-                if self.handles.contains_key(&item) {
-                    continue;
-                }
-                let flags = if item.is_dir() {
-                    FILE_FLAG_BACKUP_SEMANTICS
-                } else {
-                    FILE_ATTRIBUTE_NORMAL
-                };
-                let wide: Vec<u16> = OsStr::new(&item)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let handle = unsafe {
-                    CreateFileW(
-                        wide.as_ptr(),
-                        GENERIC_READ,
-                        FILE_SHARE_READ_WRITE,
-                        std::ptr::null_mut(),
-                        OPEN_EXISTING,
-                        flags,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-                    return Err(format!(
-                        "CreateFileW failed for {}: {}",
-                        item.display(),
-                        std::io::Error::last_os_error()
-                    ));
-                }
-                self.handles.insert(item, handle);
-            }
-            Ok(())
-        }
-
-        pub fn len(&self) -> usize {
-            self.handles.len()
-        }
-
-        pub fn close_all(&mut self) -> Result<(), String> {
-            let mut failures = Vec::new();
-            for (_path, handle) in self.handles.drain() {
-                let ok = unsafe { CloseHandle(handle) };
-                if ok == 0 {
-                    failures.push(std::io::Error::last_os_error().to_string());
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateFileW(n: *const u16, a: u32, s: u32, sa: P, d: u32, f: u32, t: P) -> P;
+    fn CloseHandle(h: P) -> i32;
+}
+#[derive(Default)]
+struct DeleteLocks(HashMap<PathBuf, P>);
+impl DeleteLocks {
+    fn hold(&mut self, _path: &Path) -> Res<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            for p in _path.parent().into_iter().chain([_path]) {
+                if !self.0.contains_key(p) {
+                    let fl = [0x80, 0x0200_0000][p.is_dir() as usize];
+                    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+                    let z = std::ptr::null_mut();
+                    let h = unsafe { CreateFileW(w.as_ptr(), 0x8000_0000, 3, z, 3, fl, z) };
+                    ensure!(h != (-1isize) as P && !h.is_null() => "CreateFileW {}: {}", p.display(), std::io::Error::last_os_error());
+                    self.0.insert(p.to_path_buf(), h);
                 }
             }
-            if !failures.is_empty() {
-                return Err(format!("CloseHandle failed: {:?}", failures));
-            }
-            Ok(())
         }
+        Ok(())
     }
-
-    impl Drop for DeleteLocks {
-        fn drop(&mut self) {
-            let _ = self.close_all();
+    fn close_all(&mut self) -> Res<()> {
+        #[cfg(windows)]
+        {
+            let bad = self
+                .0
+                .drain()
+                .fold(false, |b, (_, h)| b | (unsafe { CloseHandle(h) } == 0));
+            ensure!(!bad => "CloseHandle failed: {}", std::io::Error::last_os_error());
         }
+        Ok(())
+    }
+}
+impl Drop for DeleteLocks {
+    fn drop(&mut self) {
+        let _ = self.close_all();
     }
 }
 
-#[cfg(not(windows))]
-mod win_locks {
-    use std::path::Path;
-
-    pub struct DeleteLocks;
-
-    impl DeleteLocks {
-        pub fn new() -> Self {
-            Self
-        }
-        pub fn hold(&mut self, _path: &Path) -> Result<(), String> {
-            Ok(())
-        }
-        pub fn len(&self) -> usize {
-            0
-        }
-        pub fn close_all(&mut self) -> Result<(), String> {
-            Ok(())
-        }
-    }
-}
-
-fn download(url: &str, dest: &Path, limit: usize) -> Result<(), String> {
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let status = Command::new(curl)
-        .args([
-            "-fLsS",
-            "--retry",
-            "3",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "120",
-            "-H",
-            "User-Agent: zed-workflows-cache-acceptance",
-            url,
-            "-o",
-        ])
-        .arg(dest)
-        .status()
-        .map_err(|e| format!("Failed invoking {curl}: {e}"))?;
-    if !status.success() {
-        return Err(format!("Failed downloading {url}"));
-    }
-    let size = fs::metadata(dest).map_err(|e| e.to_string())?.len() as usize;
-    if size > limit {
-        return Err(format!("Oversized download ({size} > {limit}): {url}"));
-    }
-    Ok(())
-}
-
-fn fetch_wasmtime(scratch: &Path, system: &str) -> Result<(PathBuf, &'static str), String> {
-    let (ext, expected_sha) = match system {
-        "linux" => ("tar.xz", LINUX_WASMTIME_SHA256),
-        "windows" => ("zip", WINDOWS_WASMTIME_SHA256),
-        other => return Err(format!("Unsupported WASI host OS: {other}")),
-    };
-    let stem = format!("wasmtime-v{RUNTIME_VERSION}-x86_64-{system}");
-    let archive = scratch.join(format!("{stem}.{ext}"));
-    let url = format!(
-        "https://github.com/bytecodealliance/wasmtime/releases/download/v{RUNTIME_VERSION}/{stem}.{ext}"
-    );
-    download(&url, &archive, 64 * 1024 * 1024)?;
-    let actual = sha256_hex(&fs::read(&archive).map_err(|e| e.to_string())?);
-    if actual != expected_sha {
-        return Err(format!("Wasmtime checksum mismatch: {actual}"));
-    }
-    let bin_name = if system == "windows" {
-        "wasmtime.exe"
+fn fetch_wasmtime(scratch: &Path) -> Res<(PathBuf, &'static str)> {
+    let ext = win("zip", "tar.xz");
+    let sha = win(WINDOWS_SHA, LINUX_SHA);
+    let bin = win("wasmtime.exe", "wasmtime");
+    let os = win("windows", "linux");
+    let stem = format!("wasmtime-v{RUNTIME_VERSION}-x86_64-{os}");
+    let arc = scratch.join(format!("{stem}.{ext}"));
+    let xdir = scratch.join("wasmtime-extract");
+    let url = format!("https://github.com/bytecodealliance/wasmtime/releases/download/v{RUNTIME_VERSION}/{stem}.{ext}");
+    dl(&url, &arc, 64 * 1024 * 1024)?;
+    ensure!(sha256_hex(&rd(&arc)?) == sha => "Wasmtime checksum mismatch");
+    fs::create_dir_all(&xdir).map_err(err)?;
+    let mem = format!("{stem}/{bin}");
+    let (ad, xd) = (arc.to_str().unwrap(), xdir.to_str().unwrap());
+    if cfg!(windows) {
+        let ps = format!("Expand-Archive -LiteralPath '{ad}' -DestinationPath '{xd}'");
+        let a = ["-NoProfile", "-NonInteractive", "-Command", &ps];
+        cmd_out("powershell.exe", &a, None)?;
     } else {
-        "wasmtime"
-    };
-    let extract_dir = scratch.join("wasmtime-extract");
-    fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
-    let member = format!("{stem}/{bin_name}");
-    if ext == "zip" {
-        let status = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "Expand-Archive -LiteralPath '{}' -DestinationPath '{}'",
-                    archive.display(),
-                    extract_dir.display()
-                ),
-            ])
-            .status()
-            .map_err(|e| format!("Expand-Archive failed: {e}"))?;
-        if !status.success() {
-            return Err("Failed extracting wasmtime zip".into());
-        }
-    } else {
-        let status = Command::new("tar")
-            .args(["-xJf"])
-            .arg(&archive)
-            .arg("-C")
-            .arg(&extract_dir)
-            .arg(&member)
-            .status()
-            .map_err(|e| format!("tar extraction failed: {e}"))?;
-        if !status.success() {
-            return Err("Failed extracting wasmtime tar.xz".into());
-        }
+        cmd_out("tar", &["-xJf", ad, "-C", xd, &mem], None)?;
     }
-    let target = scratch.join(bin_name);
-    fs::copy(extract_dir.join(&member), &target).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&target)
-            .map_err(|e| e.to_string())?
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&target, perms).map_err(|e| e.to_string())?;
-    }
-    Ok((target, expected_sha))
+    let target = xdir.join(&mem);
+    set_exec(&target)?;
+    Ok((target, sha))
 }
-
-#[allow(clippy::too_many_arguments)]
-fn run_guest(
-    wasmtime: &Path,
-    wasm: &Path,
-    work: &Path,
-    assets: &HashMap<String, PathBuf>,
-    base_url: &str,
-    platform: &str,
-    scenario: &str,
-    client: &str,
-    evidence: &Path,
-    barrier: Option<Arc<Barrier>>,
-) -> Result<Value, String> {
-    fs::create_dir_all(work).map_err(|e| e.to_string())?;
-    fs::create_dir_all(evidence).map_err(|e| e.to_string())?;
-
-    let mut cmd = Command::new(wasmtime);
-    cmd.args([
-        "run",
-        "--dir",
-        ".",
-        "--env",
-        &format!("ARGO_CACHE_PLATFORM={platform}"),
-        "--env",
-        &format!("ARGO_CACHE_SCENARIO={scenario}"),
-        "--env",
-        &format!("ARGO_CACHE_CLIENT={client}"),
-    ])
-    .arg(wasm)
-    .args(["--exact", TEST_CASE, "--nocapture", "--test-threads=1"])
-    .current_dir(work)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed launching wasmtime for {scenario}/{client}: {e}"))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let err_path = evidence.join("stderr.log");
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut r = stderr;
-        let _ = std::io::Read::read_to_end(&mut r, &mut buf);
-        let _ = fs::write(&err_path, &buf);
-    });
-
-    let mut locks = win_locks::DeleteLocks::new();
-    let mut requests: Vec<Value> = Vec::new();
-    let mut interrupted = false;
-    let mut probes: usize = 0;
-    let mut stdout_log = String::new();
-    let canonical_work = fs::canonicalize(work).map_err(|e| e.to_string())?;
-
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    loop {
+struct Ctx(PathBuf, PathBuf, PathBuf, String, String, String);
+fn run_guest(c: &Ctx, work: &Path, scen: &str, cli: &str, ev: &Path, bar: Bar) -> Res<Value> {
+    fs::create_dir_all(work).map_err(err)?;
+    fs::create_dir_all(ev).map_err(err)?;
+    let err_f = fs::File::create(ev.join("stderr.log")).map_err(err)?;
+    let mut cmd = Command::new(&c.0);
+    cmd.args(["run", "--dir", "."]).current_dir(work);
+    cmd.args(["--env", &format!("ARGO_CACHE_PLATFORM={}", c.5)]);
+    cmd.args(["--env", &format!("ARGO_CACHE_SCENARIO={scen}")]);
+    cmd.args(["--env", &format!("ARGO_CACHE_CLIENT={cli}")]);
+    cmd.arg(&c.1)
+        .args(["--exact", TEST_CASE, "--nocapture", "--test-threads=1"]);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    cmd.stderr(Stdio::from(err_f));
+    let mut child = ok!(cmd.spawn() => e => "Failed launching wasmtime for {scen}/{cli}: {e}");
+    let (mut stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let mut locks = DeleteLocks::default();
+    let (mut reqs, mut intr, mut probes, mut log) = (Vec::new(), false, 0usize, String::new());
+    let cwork = fs::canonicalize(work).map_err(err)?;
+    let (mut rdr, mut line) = (BufReader::new(stdout), String::new());
+    while rdr.read_line(&mut line).map_err(err)? > 0 {
+        log.push_str(&line);
+        let rest = line.split_once(PREFIX).map(|(_, j)| j.trim().to_string());
         line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        stdout_log.push_str(&line);
-        let Some((_, json_part)) = line.split_once(PREFIX) else {
-            continue;
-        };
-        let mut request: Value =
-            serde_json::from_str(json_part.trim()).map_err(|e| e.to_string())?;
-        let reply = (|| -> Result<Value, String> {
-            let op = request["op"].as_str().ok_or("Missing op")?;
-            let relative = request["path"]
-                .as_str()
-                .unwrap_or("lock-control/server.exe");
-            let path = work.join(relative);
-            let parent_check = if path.exists() {
-                fs::canonicalize(&path).map_err(|e| e.to_string())?
+        let Some(jp) = rest else { continue };
+        let mut req: Value = serde_json::from_str(&jp).map_err(err)?;
+        let reply = (|| -> Res<Value> {
+            let op = opt!(req["op"].as_str() => "Missing op");
+            let path = work.join(req["path"].as_str().unwrap_or("lock-control/server.exe"));
+            let chk_p = if path.exists() {
+                fs::canonicalize(&path).map_err(err)?
             } else {
-                let p = path.parent().ok_or("Invalid guest path")?;
-                fs::create_dir_all(p).map_err(|e| e.to_string())?;
-                fs::canonicalize(p)
-                    .map_err(|e| e.to_string())?
-                    .join(path.file_name().ok_or("Invalid guest file name")?)
+                let p = opt!(path.parent() => "Invalid guest path");
+                fs::create_dir_all(p).map_err(err)?;
+                let n = opt!(path.file_name() => "Invalid guest file name");
+                fs::canonicalize(p).map_err(err)?.join(n)
             };
-            if !parent_check.starts_with(&canonical_work) {
-                return Err("Guest path escaped work directory".into());
-            }
-
+            ensure!(chk_p.starts_with(&cwork) => "Guest path escaped work directory");
             match op {
                 "fetch" => {
-                    let url = request["url"].as_str().ok_or("Missing url")?;
-                    let limit = request["limit"].as_u64().ok_or("Missing limit")? as usize;
-                    let expected_prefix = format!("{base_url}/");
-                    let name = url
-                        .strip_prefix(&expected_prefix)
-                        .ok_or("Unexpected fetch URL")?;
-                    let src = assets
-                        .get(name)
-                        .ok_or_else(|| format!("Unknown fetch asset: {name}"))?;
-                    let data = fs::read(src).map_err(|e| e.to_string())?;
-                    if data.len() > limit {
-                        return Err("Asset exceeds guest limit".into());
-                    }
-                    if scenario == "interrupted" && name != "SHA256SUMS" && !interrupted {
-                        interrupted = true;
-                        let cut = data.len().min(4096);
-                        fs::write(&path, &data[..cut]).map_err(|e| e.to_string())?;
+                    let url = opt!(req["url"].as_str() => "Missing url");
+                    let lim = opt!(req["limit"].as_u64() => "Missing limit") as usize;
+                    let n = opt!(url.strip_prefix(&format!("{}/", c.4)) => "Unexpected fetch URL");
+                    ensure!(n == "SHA256SUMS" || n == c.3 => "Unknown asset: {n}");
+                    let data = rd(&c.2.join(n))?;
+                    ensure!(data.len() <= lim => "Asset exceeds guest limit");
+                    if scen == "interrupted" && n != "SHA256SUMS" && !intr {
+                        intr = true;
+                        wr(&path, &data[..data.len().min(4096)])?;
                         locks.hold(&path)?;
                         return Err("runtime fixture interrupted transfer".into());
                     }
-                    fs::write(&path, &data).map_err(|e| e.to_string())?;
-                    Ok(json!({"result": Value::Null}))
+                    wr(&path, &data).map(|()| Value::Null)
                 }
-                "chmod" => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let mut perms = fs::metadata(&path)
-                            .map_err(|e| e.to_string())?
-                            .permissions();
-                        perms.set_mode(0o755);
-                        fs::set_permissions(&path, perms).map_err(|e| e.to_string())?;
-                    }
-                    Ok(json!({"result": Value::Null}))
-                }
+                "chmod" => set_exec(&path).map(|()| Value::Null),
                 "corrupt" => {
-                    if path.file_name().and_then(|s| s.to_str()) != Some("SHA256SUMS") {
-                        return Err("corrupt op requires SHA256SUMS".into());
-                    }
-                    fs::write(&path, b"corrupted in-use cached manifest")
-                        .map_err(|e| e.to_string())?;
-                    Ok(json!({"result": Value::Null}))
+                    ensure!(path.file_name() == Some("SHA256SUMS".as_ref()) => "corrupt op requires SHA256SUMS");
+                    wr(&path, b"corrupted in-use cached manifest").map(|()| Value::Null)
                 }
                 "lock-control" => {
-                    fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-                    let bin_src = assets
-                        .iter()
-                        .find(|(k, _)| k.as_str() != "SHA256SUMS")
-                        .map(|(_, v)| v)
-                        .ok_or("Missing native binary asset")?;
-                    fs::copy(bin_src, &path).map_err(|e| e.to_string())?;
-                    locks.hold(&path)?;
-                    Ok(json!({"result": Value::Null}))
+                    fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
+                    fs::copy(c.2.join(&c.3), &path).map_err(err)?;
+                    locks.hold(&path).map(|()| Value::Null)
                 }
                 "identity" => {
-                    let out = Command::new(&path)
-                        .args(["version", "--json"])
-                        .output()
-                        .map_err(|e| format!("identity probe failed: {e}"))?;
-                    if !out.status.success() {
-                        return Err(String::from_utf8_lossy(&out.stderr).to_string());
-                    }
+                    let out = cmd_out(path.to_str().unwrap(), &["version", "--json"], None)?;
                     locks.hold(&path)?;
                     probes += 1;
-                    if let Some(ref b) = barrier {
-                        if probes == 1 {
-                            b.wait();
-                        }
-                    }
-                    Ok(json!({"result": String::from_utf8_lossy(&out.stdout).to_string()}))
+                    let _ = (probes == 1).then(|| bar.as_ref().map(|b| b.wait()));
+                    Ok(json!(String::from_utf8_lossy(&out)))
                 }
                 other => Err(format!("Unexpected host operation: {other}")),
             }
         })();
-
-        let response = match reply {
-            Ok(v) => v,
-            Err(err) => json!({"error": err}),
-        };
-        request["reply"] = response.clone();
-        requests.push(request);
-        let payload = format!("{}\n", serde_json::to_string(&response).unwrap());
-        stdin
-            .write_all(payload.as_bytes())
-            .map_err(|e| e.to_string())?;
-        stdin.flush().map_err(|e| e.to_string())?;
+        let resp = reply.map_or_else(|e| json!({"error": e}), |v| json!({"result": v}));
+        req["reply"] = resp.clone();
+        reqs.push(req);
+        writeln!(stdin, "{}", serde_json::to_string(&resp).unwrap()).map_err(err)?;
+        stdin.flush().map_err(err)?;
     }
-
     drop(stdin);
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let _ = stderr_thread.join();
-    let retained_handles = locks.len();
+    let st = child.wait().map_err(err)?;
+    let retained = locks.0.len();
     locks.close_all()?;
-
-    fs::write(evidence.join("stdout.log"), &stdout_log).map_err(|e| e.to_string())?;
-    fs::write(
-        evidence.join("requests.json"),
-        format!("{}\n", serde_json::to_string_pretty(&requests).unwrap()),
-    )
-    .map_err(|e| e.to_string())?;
-
-    if !status.success() {
-        return Err(format!("Guest {scenario}/{client} failed ({status})"));
-    }
-    if !stdout_log.contains("test result: ok. 1 passed; 0 failed;") {
-        return Err(format!(
-            "Expected WASI test did not run for {scenario}/{client}"
-        ));
-    }
-    let report_path = work.join(format!("guest-report-{client}.json"));
-    let mut report: Value = serde_json::from_slice(
-        &fs::read(&report_path).map_err(|e| format!("Missing guest report: {e}"))?,
-    )
-    .map_err(|e| e.to_string())?;
-    if report["passed"].as_bool() != Some(true) || report["target"].as_str() != Some("wasm32") {
-        return Err("Guest report failed or had wrong target".into());
-    }
-    report["hostProbes"] = json!(probes);
-    report["windowsDeleteSharingDenied"] = json!(cfg!(windows));
-    report["retainedNativeHandles"] = json!(retained_handles);
-    report["requests"] = Value::Array(requests);
-    fs::write(
-        evidence.join("report.json"),
-        format!("{}\n", serde_json::to_string_pretty(&report).unwrap()),
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(report)
+    wr(&ev.join("stdout.log"), &log)?;
+    wr_j(&ev.join("requests.json"), &Value::Array(reqs.clone()))?;
+    ensure!(st.success() => "Guest {scen}/{cli} failed ({st})");
+    ensure!(log.contains("test result: ok. 1 passed; 0 failed;") => "Expected WASI test did not run: {scen}/{cli}");
+    let mut rep = ok!(rd_j(&work.join(format!("guest-report-{cli}.json"))) => e => "Missing guest report: {e}");
+    ensure!(rep["passed"] == true && rep["target"] == "wasm32" => "Guest report failed or had wrong target");
+    rep["hostProbes"] = json!(probes);
+    rep["windowsDeleteSharingDenied"] = json!(cfg!(windows));
+    rep["retainedNativeHandles"] = json!(retained);
+    rep["requests"] = Value::Array(reqs);
+    wr_j(&ev.join("report.json"), &rep)?;
+    Ok(rep)
 }
 
-pub fn run(root: &Path, output: &Path) -> Result<(), String> {
-    let out = if output.is_absolute() {
-        output.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap().join(output)
-    };
-    if out.exists() {
-        return Err(format!("Output already exists: {}", out.display()));
-    }
-    fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-
-    if !(cfg!(target_os = "linux") || cfg!(target_os = "windows")) {
-        return Err("Only Windows/Linux runtime hosts are supported".into());
-    }
-    if std::env::consts::ARCH != "x86_64" {
-        return Err("This runtime test requires x86_64".into());
-    }
-
-    let system = if cfg!(windows) { "windows" } else { "linux" };
-    let platform = format!("{system}-amd64");
-    let version = fs::read_to_string(root.join("native-server-version"))
-        .map_err(|e| e.to_string())?
-        .trim()
-        .to_string();
-    let asset = format!(
-        "{SERVER_ID}-{version}-{platform}{}",
-        if cfg!(windows) { ".exe" } else { "" }
-    );
-    let base =
-        format!("https://github.com/{NATIVE_OWNER}/{NATIVE_REPO}/releases/download/v{version}");
-
-    let mut report = json!({
-        "passed": false,
-        "cases": [],
-        "scope": "WASI installer with native host adapters, not Zed GUI",
-        "platform": platform,
-        "nativeVersion": version,
-        "wasmtimeVersion": RUNTIME_VERSION,
-    });
-
-    let res = (|| -> Result<(), String> {
-        let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let built = Command::new(&cargo_bin)
-            .args([
-                "test",
-                "--locked",
-                "--target",
-                "wasm32-wasip2",
-                "--no-run",
-                "--message-format=json",
-            ])
-            .current_dir(root)
-            .output()
-            .map_err(|e| format!("Failed compiling WASI test binary: {e}"))?;
-        fs::write(out.join("build.stdout"), &built.stdout).map_err(|e| e.to_string())?;
-        fs::write(out.join("build.stderr"), &built.stderr).map_err(|e| e.to_string())?;
-        if !built.status.success() {
-            return Err("WASI test compilation failed".into());
-        }
-        let mut binaries = Vec::new();
-        for line in String::from_utf8_lossy(&built.stdout).lines() {
-            if !line.starts_with('{') {
-                continue;
-            }
-            if let Ok(item) = serde_json::from_str::<Value>(line) {
-                if item["reason"].as_str() == Some("compiler-artifact")
-                    && item["profile"]["test"].as_bool() == Some(true)
-                {
-                    if let Some(exe) = item["executable"].as_str() {
-                        binaries.push(PathBuf::from(exe));
-                    }
+pub fn run(root: &Path, a: &[String]) -> Res<()> {
+    let out = init_out(Path::new(&req(a, "--output", "test-wasi")?))?;
+    ensure!(cfg!(target_os = "linux") || cfg!(target_os = "windows") => "Only Windows/Linux hosts supported");
+    ensure!(std::env::consts::ARCH == "x86_64" => "This runtime test requires x86_64");
+    let plat = win("windows-amd64", "linux-amd64").to_string();
+    let ver = native_ver(root)?;
+    let asset = format!("{SERVER_ID}-{ver}-{plat}{}", win(".exe", ""));
+    let base = format!("https://github.com/{NATIVE_GH}/releases/download/v{ver}");
+    let mut rep = json!({"passed":false,"cases":[],"scope":"WASI installer with native host adapters, not Zed GUI","platform":plat,"nativeVersion":ver,"wasmtimeVersion":RUNTIME_VERSION});
+    let res = (|| -> Res<()> {
+        let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        c.args("test --locked --target wasm32-wasip2 --no-run --message-format=json".split(' '));
+        let built = ok!(c.current_dir(root).output() => e => "Failed compiling WASI test: {e}");
+        wr(&out.join("build.stdout"), &built.stdout)?;
+        wr(&out.join("build.stderr"), &built.stderr)?;
+        ensure!(built.status.success() => "WASI test compilation failed");
+        let mut bins = Vec::new();
+        for l in String::from_utf8_lossy(&built.stdout).lines() {
+            if let Ok(v) = serde_json::from_str::<Value>(l) {
+                if v["reason"] == "compiler-artifact" && v["profile"]["test"] == true {
+                    bins.extend(v["executable"].as_str().map(PathBuf::from));
                 }
             }
         }
-        if binaries.len() != 1 || !binaries[0].is_file() {
-            return Err(format!(
-                "Missing/ambiguous WASI test binary: {:?}",
-                binaries
-            ));
-        }
-        let wasm_bin = binaries.remove(0);
-        report["wasmSHA256"] = json!(sha256_hex(&fs::read(&wasm_bin).map_err(|e| e.to_string())?));
-
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let scratch =
-            std::env::temp_dir().join(format!("argo-wasi-cache-{}-{stamp}", std::process::id()));
-        fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
-
-        let inner = (|| -> Result<(), String> {
-            let (wasmtime, wt_sha) = fetch_wasmtime(&scratch, system)?;
-            report["wasmtimeArchiveSHA256"] = json!(wt_sha);
-            let wt_ver = Command::new(&wasmtime)
-                .arg("--version")
-                .output()
-                .map_err(|e| e.to_string())?;
-            let wt_id = String::from_utf8_lossy(&wt_ver.stdout).trim().to_string();
-            if !wt_id.contains(&format!("wasmtime {RUNTIME_VERSION}")) {
-                return Err(format!("Unexpected wasmtime identity: {wt_id}"));
-            }
-            report["wasmtimeIdentity"] = json!(wt_id);
-
-            let mut assets = HashMap::new();
-            for (name, limit) in [
-                ("SHA256SUMS", 64 * 1024usize),
-                (asset.as_str(), 128 * 1024 * 1024),
-            ] {
-                let p = scratch.join(name);
-                download(&format!("{base}/{name}"), &p, limit)?;
-                assets.insert(name.to_string(), p);
-            }
-            let sums = fs::read_to_string(&assets["SHA256SUMS"]).map_err(|e| e.to_string())?;
-            let expected: Vec<&str> = sums
-                .lines()
-                .filter_map(|l| {
-                    let (h, n) = l.split_once("  ")?;
-                    (n == asset).then_some(h)
-                })
-                .collect();
-            let actual = sha256_hex(&fs::read(&assets[&asset]).map_err(|e| e.to_string())?);
-            if expected != vec![actual.as_str()] {
-                return Err("Native release checksum missing/duplicated/mismatched".into());
-            }
-            report["nativeAssetSHA256"] = json!(actual);
-
+        ensure!(bins.len() == 1 && bins[0].is_file() => "Missing/ambiguous WASI test binary: {bins:?}");
+        rep["wasmSHA256"] = sha256_hex(&rd(&bins[0])?).into();
+        with_temp("argo-wasi-cache-", |scratch| {
+            let (wt, wt_sha) = fetch_wasmtime(scratch)?;
+            rep["wasmtimeArchiveSHA256"] = wt_sha.into();
+            let wo = cmd_out(wt.to_str().unwrap(), &["--version"], None)?;
+            let wt_id = String::from_utf8_lossy(&wo).trim().to_string();
+            ensure!(wt_id.contains(&format!("wasmtime {RUNTIME_VERSION}")) => "Unexpected wasmtime: {wt_id}");
+            rep["wasmtimeIdentity"] = wt_id.into();
+            let actual = dl_rel(NATIVE_GH, &ver, scratch, &asset, [64 << 10, 128 << 20])?;
+            rep["nativeAssetSHA256"] = actual.clone().into();
+            let ctx = Arc::new(Ctx(wt, bins[0].clone(), scratch.into(), asset, base, plat));
             let mut cases = Vec::new();
-            for scenario in ["fresh", "interrupted", "corrupt"] {
-                let row = run_guest(
-                    &wasmtime,
-                    &wasm_bin,
-                    &scratch.join(scenario),
-                    &assets,
-                    &base,
-                    &platform,
-                    scenario,
-                    "a",
-                    &out.join(scenario),
-                    None,
-                )?;
-                if row["sha256"].as_str() != Some(actual.as_str()) {
-                    return Err(format!("WASI scenario {scenario} returned wrong sha256"));
-                }
+            for sc in ["fresh", "interrupted", "corrupt"] {
+                let row = run_guest(&ctx, &scratch.join(sc), sc, "a", &out.join(sc), None)?;
+                ensure!(row["sha256"] == actual => "WASI scenario {sc} returned wrong sha256");
                 cases.push(row);
             }
-
-            let barrier = Arc::new(Barrier::new(2));
-            let mut handles = Vec::new();
-            for client in ["a", "b"] {
-                let wt = wasmtime.clone();
-                let wb = wasm_bin.clone();
-                let work = scratch.join("concurrent");
-                let assets_clone = assets.clone();
-                let base_clone = base.clone();
-                let plat_clone = platform.clone();
-                let ev = out.join(format!("concurrent-{client}"));
-                let b = Arc::clone(&barrier);
-                handles.push(std::thread::spawn(move || {
-                    run_guest(
-                        &wt,
-                        &wb,
-                        &work,
-                        &assets_clone,
-                        &base_clone,
-                        &plat_clone,
-                        "concurrent",
-                        client,
-                        &ev,
-                        Some(b),
-                    )
-                }));
+            let bar = Arc::new(Barrier::new(2));
+            let mut hs = Vec::new();
+            for cli in ["a", "b"] {
+                let (c, b) = (Arc::clone(&ctx), Arc::clone(&bar));
+                let w = scratch.join("concurrent");
+                let e = out.join(format!("concurrent-{cli}"));
+                let f = move || run_guest(&c, &w, "concurrent", cli, &e, Some(b));
+                hs.push(std::thread::spawn(f));
             }
-            for h in handles {
-                let row = h.join().map_err(|_| "Concurrent WASI thread panicked")??;
-                if row["sha256"].as_str() != Some(actual.as_str()) {
-                    return Err("Concurrent WASI scenario returned wrong sha256".into());
-                }
+            for h in hs {
+                let row = ok!(h.join() => "Concurrent WASI thread panicked")?;
+                ensure!(row["sha256"] == actual => "Concurrent WASI scenario returned wrong sha256");
                 cases.push(row);
             }
-
-            let mut src_hashes = BTreeMap::new();
-            for rel in [
-                "src/distribution.rs",
-                "src/distribution/tests.rs",
-                "src/distribution/tests/runtime.rs",
-                "Cargo.toml",
-                "Cargo.lock",
-                "rust-toolchain.toml",
-                "native-server-version",
-            ] {
-                src_hashes.insert(
-                    rel.to_string(),
-                    sha256_hex(&fs::read(root.join(rel)).map_err(|e| e.to_string())?),
-                );
+            let srcs = "src/distribution.rs src/distribution/tests.rs src/distribution/tests/runtime.rs Cargo.toml Cargo.lock rust-toolchain.toml native-server-version";
+            let mut sh = BTreeMap::new();
+            for r in srcs.split(' ') {
+                sh.insert(r, sha256_hex(&rd(&root.join(r))?));
             }
-            report["sourceSHA256"] = json!(src_hashes);
-            report["passed"] = json!(cases.len() == 5);
-            report["cases"] = Value::Array(cases);
+            rep["sourceSHA256"] = json!(sh);
+            rep["passed"] = json!(cases.len() == 5);
+            rep["cases"] = Value::Array(cases);
             Ok(())
-        })();
-        let _ = fs::remove_dir_all(&scratch);
-        inner
-    })();
-
-    if let Err(ref e) = res {
-        report["error"] = json!(e);
-    }
-    fs::write(
-        out.join("report.json"),
-        format!("{}\n", serde_json::to_string_pretty(&report).unwrap()),
-    )
-    .map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        json!({
-            "passed": report["passed"],
-            "cases": report["cases"].as_array().map_or(0, Vec::len),
-            "error": report.get("error"),
         })
-    );
+    })();
+    if let Err(ref e) = res {
+        rep["error"] = json!(e);
+    }
+    wr_j(&out.join("report.json"), &rep)?;
+    let sum = json!({"passed":rep["passed"],"cases":rep["cases"].as_array().map_or(0, Vec::len),"error":rep.get("error")});
+    println!("{sum}");
     res
 }
