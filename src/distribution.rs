@@ -1,420 +1,221 @@
 //! Pinned, checksum-verified downloads in the extension's private work directory.
 //! The host boundary is injected so acceptance tests exercise this exact installer.
 use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::Read,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
 
-pub fn server_version() -> &'static str {
-    include_str!("../native-server-version").trim()
-}
-
-fn valid_release_version(version: &str) -> bool {
-    let (core, prerelease) = version
-        .split_once('-')
-        .map_or((version, None), |(core, pre)| (core, Some(pre)));
-    let number = |part: &str| {
-        !part.is_empty()
-            && part.bytes().all(|byte| byte.is_ascii_digit())
-            && (part == "0" || !part.starts_with('0'))
-    };
-    let mut components = core.split('.');
-    let core_valid =
-        (0..3).all(|_| components.next().is_some_and(number)) && components.next().is_none();
-    core_valid
-        && prerelease.is_none_or(|pre| {
-            pre.split('.').all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                    && (!part.bytes().all(|byte| byte.is_ascii_digit()) || number(part))
-            })
-        })
-}
+type Res<T> = Result<T, String>;
 pub const MAX_BINARY: u64 = 128 * 1024 * 1024;
 pub const MAX_CHECKSUMS: u64 = 64 * 1024;
-const REPOSITORY: &str = "https://github.com/lazysnail1024/argo-workflows-lsp";
+const REPO: &str = "https://github.com/lazysnail1024/argo-workflows-lsp";
 const COMPLETE: &str = ".complete";
 static ATTEMPT: AtomicU64 = AtomicU64::new(0);
 
+macro_rules! ensure {
+    ($c:expr => $f:literal $($t:tt)*) => { if !$c { return Err(format!($f $($t)*)); } };
+    ($c:expr => $m:expr) => { if !$c { return Err($m.into()); } };
+}
+macro_rules! ok {
+    ($e:expr => $v:ident => $($t:tt)+) => { match $e { Ok(v) => v, Err($v) => return Err(format!($($t)+)) } };
+    ($e:expr => $f:literal $($t:tt)*) => { match $e { Ok(v) => v, Err(_) => return Err(format!($f $($t)*)) } };
+}
+macro_rules! opt {
+    ($e:expr => $f:literal $($t:tt)*) => { match $e { Some(v) => v, None => return Err(format!($f $($t)*)) } };
+    ($e:expr => $m:expr) => { match $e { Some(v) => v, None => return Err($m.into()) } };
+}
+pub(crate) fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+pub fn server_version() -> &'static str {
+    include_str!("../native-server-version").trim()
+}
+fn valid_release_version(v: &str) -> bool {
+    let dig = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let num = |s: &str| !s.is_empty() && dig(s) && (s == "0" || !s.starts_with('0'));
+    let ok_b = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    let ok_p = |s: &str| !s.is_empty() && s.bytes().all(ok_b) && (!dig(s) || num(s));
+    let (core, pre) = v.split_once('-').map_or((v, None), |(c, p)| (c, Some(p)));
+    let ok_c = core.split('.').count() == 3 && core.split('.').all(num);
+    ok_c && pre.is_none_or(|p| p.split('.').all(ok_p))
+}
 pub trait Host {
     fn which(&mut self) -> Option<String> {
         None
     }
-    fn fetch(&mut self, url: &str, destination: &Path, limit: u64) -> Result<(), String>;
-    fn make_executable(&mut self, path: &Path) -> Result<(), String>;
-    fn identity(&mut self, path: &Path) -> Result<Vec<u8>, String>;
+    fn fetch(&mut self, url: &str, dest: &Path, limit: u64) -> Res<()>;
+    fn make_executable(&mut self, path: &Path) -> Res<()>;
+    fn identity(&mut self, path: &Path) -> Res<Vec<u8>>;
 }
-
-pub fn asset_name(version: &str, platform: &str) -> Result<String, String> {
-    if !matches!(
-        platform,
-        "linux-amd64" | "linux-arm64" | "darwin-amd64" | "darwin-arm64" | "windows-amd64"
-    ) {
-        return Err(format!("Unsupported server platform {platform}; configure settings.serverPath for a compatible native build"));
-    }
-    if !valid_release_version(version) {
-        return Err("Invalid pinned release version".into());
-    }
-    Ok(format!(
-        "argo-workflows-ls-{version}-{platform}{}",
-        if platform.starts_with("windows-") {
-            ".exe"
-        } else {
-            ""
-        }
-    ))
+pub fn asset_name(ver: &str, plat: &str) -> Res<String> {
+    let ps = "linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64";
+    ensure!(ps.split(' ').any(|p| p == plat) => "Unsupported server platform {plat}; configure settings.serverPath for a compatible native build");
+    ensure!(valid_release_version(ver) => "Invalid pinned release version");
+    let ext = ["", ".exe"][plat.starts_with("win") as usize];
+    Ok(format!("argo-workflows-ls-{ver}-{plat}{ext}"))
 }
-
-fn existing_directory(path: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_dir() => Ok(true),
-        Ok(_) => Err(format!(
-            "Server cache must be a regular directory: {}",
-            path.display()
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!(
-            "Cannot inspect server cache {}: {error}",
-            path.display()
-        )),
-    }
+fn inspect(path: &Path, dir: bool, lim: u64) -> Res<bool> {
+    let p = path.display();
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("Cannot inspect server cache {p}: {e}")),
+    };
+    let ft = m.file_type();
+    ensure!(!dir || ft.is_dir() => "Server cache must be a regular directory: {p}");
+    ensure!(dir || ft.is_file() => "Server cache entry must be a regular file: {p}");
+    Ok(dir || (m.len() > 0 && m.len() <= lim))
 }
-
-fn directory(path: &Path) -> Result<(), String> {
+fn directory(path: &Path) -> Res<()> {
+    let p = path.display();
     match fs::create_dir(path) {
         Ok(()) => Ok(()),
-        // Creation is atomic: an existing root, including another installer's
-        // winning creation, is usable only when it is a regular directory.
-        Err(error)
-            if error.kind() == std::io::ErrorKind::AlreadyExists && existing_directory(path)? =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(format!(
-            "Cannot create server cache {}: {error}",
-            path.display()
-        )),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && inspect(path, true, 0)? => Ok(()),
+        Err(e) => Err(format!("Cannot create server cache {p}: {e}")),
     }
 }
-
-fn regular(path: &Path, limit: u64) -> Result<bool, String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.file_type().is_file() => Err(format!(
-            "Server cache entry must be a regular file: {}",
-            path.display()
-        )),
-        Ok(metadata) => Ok(metadata.len() > 0 && metadata.len() <= limit),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!(
-            "Cannot inspect cache file {}: {error}",
-            path.display()
-        )),
-    }
-}
-
-pub fn checksum(manifest: &[u8], asset: &str) -> Result<String, String> {
-    if manifest.len() as u64 > MAX_CHECKSUMS {
-        return Err("Release checksum manifest exceeds its size limit".into());
-    }
-    let text =
-        std::str::from_utf8(manifest).map_err(|_| "Release checksum manifest is not UTF-8")?;
+pub fn checksum(m: &[u8], asset: &str) -> Res<String> {
+    ensure!(m.len() as u64 <= MAX_CHECKSUMS => "Release checksum manifest exceeds its size limit");
+    let text = ok!(std::str::from_utf8(m) => "Release checksum manifest is not UTF-8");
     let mut found = None;
     for line in text.lines() {
-        let Some((digest, name)) = line.split_once("  ") else {
-            return Err("Malformed SHA256SUMS entry".into());
-        };
-        if digest.len() != 64
-            || !digest
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            || name.is_empty()
-            || name.contains(['/', '\\'])
-            || name.bytes().any(|byte| byte.is_ascii_whitespace())
-        {
-            return Err("Malformed SHA256SUMS digest or asset name".into());
-        }
-        if name == asset && found.replace(digest.to_owned()).is_some() {
-            return Err(format!("Duplicate SHA256SUMS entry for {asset}"));
-        }
+        let (hex, name) = opt!(line.split_once("  ") => "Malformed SHA256SUMS entry");
+        let ok_h = hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        ensure!(ok_h && !name.is_empty() && !name.contains(['/', '\\']) && !name.bytes().any(|b| b.is_ascii_whitespace()) => "Malformed SHA256SUMS digest or asset name");
+        ensure!(name != asset || found.replace(hex.to_owned()).is_none() => "Duplicate SHA256SUMS entry for {asset}");
     }
-    found.ok_or_else(|| format!("Release checksum missing for {asset}"))
+    Ok(opt!(found => "Release checksum missing for {asset}"))
 }
-
-pub fn digest(path: &Path) -> Result<String, String> {
-    let mut file =
-        fs::File::open(path).map_err(|error| format!("Cannot read server binary: {error}"))?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    let mut received = 0_u64;
+pub fn digest(path: &Path) -> Res<String> {
+    let mut f = ok!(File::open(path) => e => "Cannot read server binary: {e}");
+    let (mut h, mut buf, mut tot) = (Sha256::new(), [0_u8; 64 * 1024], 0_u64);
     loop {
-        let count = file
-            .read(&mut buffer)
-            .map_err(|error| format!("Cannot hash server binary: {error}"))?;
-        if count == 0 {
-            break;
+        let n = ok!(f.read(&mut buf) => e => "Cannot hash server binary: {e}");
+        if n == 0 {
+            return Ok(format!("{:x}", h.finalize()));
         }
-        received += count as u64;
-        if received > MAX_BINARY {
-            return Err("Server binary exceeds its size limit".into());
-        }
-        hash.update(&buffer[..count]);
+        tot += n as u64;
+        ensure!(tot <= MAX_BINARY => "Server binary exceeds its size limit");
+        h.update(&buf[..n]);
     }
-    Ok(format!("{:x}", hash.finalize()))
 }
-
-fn verified<H: Host>(
-    folder: &Path,
-    asset: &str,
-    version: &str,
-    host: &mut H,
-) -> Result<Option<PathBuf>, String> {
-    let sums = folder.join("SHA256SUMS");
-    let binary = folder.join(asset);
-    if !regular(&sums, MAX_CHECKSUMS)? || !regular(&binary, MAX_BINARY)? {
-        return Ok(None);
-    }
-    let data = fs::read(&sums).map_err(|error| error.to_string())?;
-    let expected = match checksum(&data, asset) {
-        Ok(value) => value,
-        Err(_) => return Ok(None),
-    };
-    if digest(&binary)? != expected {
-        return Ok(None);
-    }
-    let validated = (|| {
-        host.make_executable(&binary)?;
-        crate::identity::validate(&host.identity(&binary)?, Some(version))
-    })();
-    validated.map_err(|error| format!("Cannot validate cached server {}: {error}. Stop the language server and remove this version directory before retrying installation, or configure settings.serverPath.", folder.display()))?;
-    Ok(Some(binary))
+fn nonce() -> Res<String> {
+    let d = UNIX_EPOCH.elapsed().map_err(err)?;
+    let n = ATTEMPT.fetch_add(1, Ordering::Relaxed);
+    Ok(format!("{}-{n}", d.as_nanos()))
 }
-
-fn nonce() -> Result<String, String> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_nanos();
-    Ok(format!("{now}-{}", ATTEMPT.fetch_add(1, Ordering::Relaxed)))
-}
-
-fn generation(
-    root: &Path,
-    slot: &str,
-    mut next_nonce: impl FnMut() -> Result<String, String>,
-) -> Result<PathBuf, String> {
+fn generation(root: &Path, slot: &str, mut next: impl FnMut() -> Res<String>) -> Res<PathBuf> {
     for _ in 0..8 {
-        let path = root.join(format!("{slot}.gen2-{}", next_nonce()?));
+        let path = root.join(format!("{slot}.gen2-{}", next()?));
+        let p = path.display();
         match fs::create_dir(&path) {
             Ok(()) => return Ok(path),
-            // Clocks and per-process counters can coincide across hosts. Only
-            // exclusive creation establishes ownership. Never write a collision.
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(format!(
-                    "Cannot create server generation {}: {error}",
-                    path.display()
-                ))
-            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot create server generation {p}: {e}")),
         }
     }
     Err("Cannot allocate a server generation after repeated collisions".into())
 }
-
-fn cached<H: Host>(
-    root: &Path,
-    slot: &str,
-    asset: &str,
-    version: &str,
-    host: &mut H,
-) -> Result<Option<PathBuf>, String> {
-    let legacy = root.join(slot);
-    if existing_directory(&legacy)? {
-        if let Some(binary) = verified(&legacy, asset, version, host)? {
-            return Ok(Some(binary));
+fn cached<H: Host>(root: &Path, slot: &str, a: &str, v: &str, h: &mut H) -> Res<Option<PathBuf>> {
+    let (old_pfx, pfx) = (format!("{slot}.gen-"), format!("{slot}.gen2-"));
+    let mut gens = Vec::new();
+    for entry in fs::read_dir(root).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let raw = entry.file_name();
+        let Some(n) = raw.to_str() else { continue };
+        let m = n.starts_with(&pfx) && n.len() > pfx.len();
+        if m || (n.starts_with(&old_pfx) && n.len() > old_pfx.len()) {
+            gens.push((entry.path(), m));
         }
     }
-    let legacy_prefix = format!("{slot}.gen-");
-    let prefix = format!("{slot}.gen2-");
-    let mut generations = Vec::new();
-    for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
+    gens.sort();
+    for (dir, m) in std::iter::once((root.join(slot), false)).chain(gens) {
+        if !inspect(&dir, true, 0)? || (m && !inspect(&dir.join(COMPLETE), true, 0)?) {
+            continue;
+        }
+        let (sums, bin) = (dir.join("SHA256SUMS"), dir.join(a));
+        if !inspect(&sums, false, MAX_CHECKSUMS)? || !inspect(&bin, false, MAX_BINARY)? {
+            continue;
+        }
+        let Ok(exp) = checksum(&fs::read(&sums).map_err(err)?, a) else {
             continue;
         };
-        let needs_marker = name.starts_with(&prefix) && name.len() > prefix.len();
-        if needs_marker || (name.starts_with(&legacy_prefix) && name.len() > legacy_prefix.len()) {
-            generations.push((entry.path(), needs_marker));
+        if digest(&bin)? != exp {
+            continue;
         }
-    }
-    generations.sort();
-    for (generation, needs_marker) in generations {
-        if existing_directory(&generation)?
-            && (!needs_marker || existing_directory(&generation.join(COMPLETE))?)
-        {
-            // New generations can be visible while their owner is downloading
-            // or probing. Only the atomic final marker publishes them. Legacy
-            // slots were published by rename and intentionally have no marker.
-            if let Some(binary) = verified(&generation, asset, version, host)? {
-                return Ok(Some(binary));
-            }
-        }
+        let id = h.make_executable(&bin).and_then(|()| h.identity(&bin));
+        let r = id.and_then(|b| crate::identity::validate(&b, Some(v)));
+        ok!(r => e => "Cannot validate cached server {}: {e}. Stop the language server and remove this version directory before retrying installation, or configure settings.serverPath.", dir.display());
+        return Ok(Some(bin));
     }
     Ok(None)
 }
-
-fn remove_directory(path: &Path) -> Result<(), String> {
-    // remove_dir_all does not follow symlinks. The top-level type is checked too.
-    if !fs::symlink_metadata(path)
-        .map_err(|error| error.to_string())?
-        .file_type()
-        .is_dir()
-    {
-        return Err(format!(
-            "Refusing to remove non-directory cache entry {}",
-            path.display()
-        ));
-    }
-    fs::remove_dir_all(path)
-        .map_err(|error| format!("Cannot clean temporary cache {}: {error}", path.display()))
+fn stage_install<H: Host>(stage: &Path, asset: &str, ver: &str, host: &mut H) -> Res<PathBuf> {
+    let base = format!("{REPO}/releases/download/v{ver}");
+    let (sums, surl) = (stage.join("SHA256SUMS"), format!("{base}/SHA256SUMS"));
+    ok!(host.fetch(&surl, &sums, MAX_CHECKSUMS) => e => "Cannot download checksum manifest from {surl}: {e}");
+    ensure!(inspect(&sums, false, MAX_CHECKSUMS)? => "Missing or oversized release checksum manifest");
+    let exp = checksum(&fs::read(&sums).map_err(err)?, asset)?;
+    let (bin, burl) = (stage.join(asset), format!("{base}/{asset}"));
+    ok!(host.fetch(&burl, &bin, MAX_BINARY) => e => "Cannot download native server from {burl}: {e}");
+    ensure!(inspect(&bin, false, MAX_BINARY)? && digest(&bin)? == exp => "SHA-256 mismatch for {asset}; refusing to execute downloaded bytes");
+    host.make_executable(&bin)?;
+    crate::identity::validate(&host.identity(&bin)?, Some(ver))?;
+    ok!(fs::create_dir(stage.join(COMPLETE)) => e => "Cannot publish verified server cache {}: {e}", stage.display());
+    Ok(bin)
 }
-
-pub fn install<H: Host>(
-    root: &Path,
-    platform: &str,
-    version: &str,
-    host: &mut H,
-) -> Result<PathBuf, String> {
-    let asset = asset_name(version, platform)?;
+pub fn install<H: Host>(root: &Path, plat: &str, ver: &str, host: &mut H) -> Res<PathBuf> {
+    let asset = asset_name(ver, plat)?;
     directory(root)?;
-    let slot = format!("v{version}-{platform}");
-    if let Some(binary) = cached(root, &slot, &asset, version, host)? {
-        return Ok(binary);
+    let slot = format!("v{ver}-{plat}");
+    if let Some(bin) = cached(root, &slot, &asset, ver, host)? {
+        return Ok(bin);
     }
-    // Keep this pathname for the entire lifetime of the executable. Windows
-    // can refuse to rename or delete a directory after its executable is probed,
-    // even though hashing and native execution succeeded.
     let stage = generation(root, &slot, nonce)?;
-    let result = (|| {
-        let url = format!("{REPOSITORY}/releases/download/v{version}");
-        let sums = stage.join("SHA256SUMS");
-        let sums_url = format!("{url}/SHA256SUMS");
-        host.fetch(&sums_url, &sums, MAX_CHECKSUMS)
-            .map_err(|error| {
-                format!("Cannot download checksum manifest from {sums_url}: {error}")
-            })?;
-        if !regular(&sums, MAX_CHECKSUMS)? {
-            return Err("Missing or oversized release checksum manifest".into());
+    let res = stage_install(&stage, &asset, ver, host).map_err(|e| {
+        let clean = (|| -> Res<()> {
+            if stage.try_exists().map_err(err)? {
+                ensure!(fs::symlink_metadata(&stage).map_err(err)?.file_type().is_dir() => "Refusing to remove non-directory cache entry {}", stage.display());
+                ok!(fs::remove_dir_all(&stage) => c => "Cannot clean temporary cache {}: {c}", stage.display());
+            }
+            Ok(())
+        })();
+        match clean {
+            Ok(()) => e,
+            Err(c) => format!("{e}; {c}; incomplete cache cleanup deferred"),
         }
-        let expected = checksum(&fs::read(&sums).map_err(|error| error.to_string())?, &asset)?;
-        let binary = stage.join(&asset);
-        let binary_url = format!("{url}/{asset}");
-        host.fetch(&binary_url, &binary, MAX_BINARY)
-            .map_err(|error| format!("Cannot download native server from {binary_url}: {error}"))?;
-        if !regular(&binary, MAX_BINARY)? || digest(&binary)? != expected {
-            return Err(format!(
-                "SHA-256 mismatch for {asset}; refusing to execute downloaded bytes"
-            ));
-        }
-        host.make_executable(&binary)?;
-        crate::identity::validate(&host.identity(&binary)?, Some(version))?;
-        // An empty directory is an atomic completion marker: there is no partial
-        // payload for a concurrent reader to observe. It is not a trust bypass;
-        // cached() still verifies every byte and the native identity on reuse.
-        fs::create_dir(stage.join(COMPLETE)).map_err(|error| {
-            format!(
-                "Cannot publish verified server cache {}: {error}",
-                stage.display()
-            )
-        })?;
-        Ok(binary)
-    })();
-    // Successful generations never move and are never cleaned here. Concurrent
-    // installers can each publish one. A failed attempt is unmarked and ignored;
-    // cleanup is best effort, including if Windows still holds its executable.
-    let result = if let Err(error) = result {
-        let cleanup = stage
-            .try_exists()
-            .map_err(|error| error.to_string())
-            .and_then(|exists| {
-                if exists {
-                    remove_directory(&stage)
-                } else {
-                    Ok(())
-                }
-            });
-        match cleanup {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(format!(
-                "{error}; {cleanup}; incomplete cache cleanup deferred"
-            )),
-        }
-    } else {
-        result
-    };
-    result.map_err(|error| format!("Cannot install Workflows server v{version} for {platform}: {error}. Check network access and release assets, or configure lsp.argo-workflows-ls.settings.serverPath for an offline installation. Existing versions are retained; no older release is selected automatically."))
+    });
+    res.map_err(|e| format!("Cannot install Workflows server v{ver} for {plat}: {e}. Check network access and release assets, or configure lsp.argo-workflows-ls.settings.serverPath for an offline installation. Existing versions are retained; no older release is selected automatically."))
 }
-
-/// Explicit paths take precedence, even on platforms with no published asset.
-/// Do not inspect them with WASI filesystem APIs: user binaries are outside the sandbox.
 pub fn resolve<H: Host>(
     root: &Path,
-    platform: Option<&str>,
-    windows: bool,
-    settings: Option<&serde_json::Value>,
+    plat: Option<&str>,
+    win: bool,
+    cfg: Option<&serde_json::Value>,
     host: &mut H,
-) -> Result<PathBuf, String> {
-    let explicit = settings.and_then(|value| value.get("serverPath"));
-    let path = match explicit {
-        Some(value) => Some(
-            value
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .ok_or("settings.serverPath must be an absolute path string")?
-                .to_owned(),
-        ),
+) -> Res<PathBuf> {
+    let exp = cfg.and_then(|v| v.get("serverPath"));
+    let path = match exp {
+        Some(v) => Some(opt!(v.as_str().filter(|s| !s.is_empty()) => "settings.serverPath must be an absolute path string").into()),
         None => host.which(),
     };
-    if let Some(path) = path {
-        let absolute = if windows {
-            path.starts_with("\\\\")
-                || path.starts_with("//")
-                || (path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                    && path.as_bytes().get(1) == Some(&b':')
-                    && matches!(path.as_bytes().get(2), Some(b'\\' | b'/')))
-        } else {
-            path.starts_with('/')
-        };
-        if !absolute {
-            return Err("Server executable path must be absolute".into());
-        }
-        let path = PathBuf::from(path);
-        let description = if explicit.is_some() {
-            "settings.serverPath"
-        } else {
-            "PATH executable argo-workflows-ls"
-        };
-        crate::identity::validate(&host.identity(&path).map_err(|error| format!("Cannot run {description} {path:?}: {error}. Correct the executable path or remove the override/PATH entry to use the managed release."))?, None)
-            .map_err(|error| format!("Invalid {description} {path:?}: {error}. Correct the executable or remove it to use the managed release."))?;
+    if let Some(p) = path {
+        let b = p.as_bytes();
+        ensure!(if win { p.starts_with("\\\\") || p.starts_with("//") || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b"\\/".contains(&b[2])) } else { p.starts_with('/') } => "Server executable path must be absolute");
+        let path = PathBuf::from(p);
+        let d =
+            ["PATH executable argo-workflows-ls", "settings.serverPath"][exp.is_some() as usize];
+        let id = ok!(host.identity(&path) => e => "Cannot run {d} {path:?}: {e}. Correct the executable path or remove the override/PATH entry to use the managed release.");
+        ok!(crate::identity::validate(&id, None) => e => "Invalid {d} {path:?}: {e}. Correct the executable or remove it to use the managed release.");
         return Ok(path);
     }
-    install(
-        root,
-        platform.ok_or("No published server for this platform; configure settings.serverPath")?,
-        server_version(),
-        host,
-    )
+    let plat = opt!(plat => "No published server for this platform; configure settings.serverPath");
+    install(root, plat, server_version(), host)
 }
-
 #[cfg(test)]
 mod tests;
-
 #[cfg(not(test))]
 pub struct ZedHost<'a>(pub &'a zed_extension_api::Worktree);
 #[cfg(not(test))]
@@ -422,43 +223,25 @@ impl Host for ZedHost<'_> {
     fn which(&mut self) -> Option<String> {
         self.0.which("argo-workflows-ls")
     }
-    fn fetch(&mut self, url: &str, destination: &Path, limit: u64) -> Result<(), String> {
-        // Both assets use Zed's download API and its capability restrictions.
-        // This API has no streaming limit; reject oversized files before reading,
-        // hashing, chmod or execution and remove the entire staging directory.
-        zed_extension_api::download_file(
-            url,
-            destination.to_str().ok_or("Server path is not UTF-8")?,
-            zed_extension_api::DownloadedFileType::Uncompressed,
-        )?;
-        if !regular(destination, limit)? {
-            return Err(format!(
-                "Missing, empty, or oversized download (limit {limit} bytes)"
-            ));
-        }
+    fn fetch(&mut self, url: &str, dest: &Path, limit: u64) -> Res<()> {
+        let s = opt!(dest.to_str() => "Server path is not UTF-8");
+        let k = zed_extension_api::DownloadedFileType::Uncompressed;
+        zed_extension_api::download_file(url, s, k)?;
+        ensure!(inspect(dest, false, limit)? => "Missing, empty, or oversized download (limit {limit} bytes)");
         Ok(())
     }
-    fn make_executable(&mut self, path: &Path) -> Result<(), String> {
-        zed_extension_api::make_file_executable(path.to_str().ok_or("Server path is not UTF-8")?)
+    fn make_executable(&mut self, path: &Path) -> Res<()> {
+        zed_extension_api::make_file_executable(opt!(path.to_str() => "Server path is not UTF-8"))
     }
-    fn identity(&mut self, path: &Path) -> Result<Vec<u8>, String> {
-        // Managed paths are sandbox-relative; host processes do not inherit that
-        // working directory. External paths are already native absolute paths.
-        let absolute = if path.starts_with("servers") {
-            std::env::current_dir()
-                .map_err(|error| error.to_string())?
-                .join(path)
-        } else {
-            path.to_path_buf()
-        };
-        let output = zed_extension_api::process::Command::new(
-            absolute.to_str().ok_or("Server path is not UTF-8")?,
-        )
-        .args(["version", "--json"])
-        .output()?;
-        if output.status != Some(0) {
-            return Err("Server identity command failed".into());
+    fn identity(&mut self, path: &Path) -> Res<Vec<u8>> {
+        let mut abs = path.to_path_buf();
+        if path.starts_with("servers") {
+            abs = std::env::current_dir().map_err(err)?.join(path);
         }
-        Ok(output.stdout)
+        let s = opt!(abs.to_str() => "Server path is not UTF-8");
+        let cmd = zed_extension_api::process::Command::new(s);
+        let out = cmd.args(["version", "--json"]).output()?;
+        ensure!(out.status == Some(0) => "Server identity command failed");
+        Ok(out.stdout)
     }
 }

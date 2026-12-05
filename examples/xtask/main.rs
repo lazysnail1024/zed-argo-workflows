@@ -1,3 +1,15 @@
+macro_rules! ensure {
+    ($c:expr => $f:literal $($t:tt)*) => { if !$c { return Err(format!($f $($t)*)); } };
+    ($c:expr => $m:expr) => { if !$c { return Err($m.into()); } };
+}
+macro_rules! ok {
+    ($e:expr => $v:ident => $($t:tt)+) => { match $e { Ok(v) => v, Err($v) => return Err(format!($($t)+)) } };
+    ($e:expr => $f:literal $($t:tt)*) => { match $e { Ok(v) => v, Err(_) => return Err(format!($f $($t)*)) } };
+}
+macro_rules! opt {
+    ($e:expr => $f:literal $($t:tt)*) => { match $e { Some(v) => v, None => return Err(format!($f $($t)*)) } };
+    ($e:expr => $m:expr) => { match $e { Some(v) => v, None => return Err($m.into()) } };
+}
 mod package;
 mod released_identity;
 mod test_install;
@@ -6,127 +18,33 @@ mod test_snippets;
 mod test_wasi;
 mod toml_min;
 mod zip_store;
-
-use std::path::PathBuf;
 use std::process::ExitCode;
-
-fn root_dir() -> PathBuf {
-    std::env::current_dir().expect("cannot determine current working directory")
-}
-
-fn flag_value(args: &[String], flag: &str) -> Result<Option<String>, String> {
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == flag {
-            let val = args
-                .get(i + 1)
-                .ok_or_else(|| format!("{flag} requires a value"))?;
-            return Ok(Some(val.clone()));
-        }
-        i += 1;
-    }
-    Ok(None)
-}
-
-fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|a| a == flag)
-}
-
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!(
-            "Usage: cargo xtask <version|package|test-package|test-snippets|test-wasi|test-install|verify-released-identity> [options]"
-        );
+        eprintln!("Usage: cargo xtask <version|package|test-package|test-snippets|test-wasi|test-install|verify-released-identity> [options]");
         return ExitCode::from(2);
     }
-    let root = root_dir();
-    let rest = &args[1..];
-    let (res, err_code) = match args[0].as_str() {
-        "version" => {
-            let tag = match flag_value(rest, "--tag") {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let r = package::identity(&root, tag.as_deref()).map(|id| {
-                println!("version={}", id.version);
-            });
-            (r, 2)
-        }
-        "package" => {
-            let r = (|| -> Result<(), String> {
-                let wasm =
-                    PathBuf::from(flag_value(rest, "--wasm")?.ok_or("Packaging needs --wasm")?);
-                let output =
-                    PathBuf::from(flag_value(rest, "--output")?.ok_or("Packaging needs --output")?);
-                let commit = flag_value(rest, "--source-commit")?
-                    .ok_or("Packaging needs --source-commit")?;
-                let tag = flag_value(rest, "--tag")?;
-                let record =
-                    package::package_adapter(&root, &wasm, &output, &commit, tag.as_deref())?;
-                println!("{}", serde_json::to_string(&record).unwrap());
-                Ok(())
-            })();
-            (r, 2)
-        }
-        "test-package" => {
-            let r = (|| -> Result<(), String> {
-                let wasm =
-                    PathBuf::from(flag_value(rest, "--wasm")?.ok_or("test-package needs --wasm")?);
-                let output = PathBuf::from(
-                    flag_value(rest, "--output")?.ok_or("test-package needs --output")?,
-                );
-                test_package::run(&root, &wasm, &output)
-            })();
-            (r, 1)
-        }
-        "test-snippets" => {
-            let r = (|| -> Result<(), String> {
-                let binary = flag_value(rest, "--binary")?.map(PathBuf::from);
-                let download_pinned = has_flag(rest, "--download-pinned");
-                let output = PathBuf::from(
-                    flag_value(rest, "--output")?.ok_or("test-snippets needs --output")?,
-                );
-                test_snippets::run(&root, binary.as_deref(), download_pinned, &output)
-            })();
-            (r, 1)
-        }
-        "test-wasi" => {
-            let r = (|| -> Result<(), String> {
-                let output =
-                    PathBuf::from(flag_value(rest, "--output")?.ok_or("test-wasi needs --output")?);
-                test_wasi::run(&root, &output)
-            })();
-            (r, 1)
-        }
-        "test-install" => {
-            let r = (|| -> Result<(), String> {
-                let commit = flag_value(rest, "--source-commit")?;
-                let version = flag_value(rest, "--version")?;
-                let assets = flag_value(rest, "--assets-dir")?.map(PathBuf::from);
-                let report = flag_value(rest, "--report")?.map(PathBuf::from);
-                test_install::run(
-                    &root,
-                    commit.as_deref(),
-                    version.as_deref(),
-                    assets.as_deref(),
-                    report.as_deref(),
-                )
-            })();
-            (r, 1)
-        }
-        "verify-released-identity" => (released_identity::run(&root), 1),
-        other => (Err(format!("Unknown xtask subcommand: {other}")), 2),
+    let root = std::env::current_dir().expect("cannot determine current working directory");
+    let (cmd, a) = (args[0].as_str(), &args[1..]);
+    let res = match cmd {
+        "version" => package::flag(a, "--tag")
+            .and_then(|t| package::identity(&root, t.as_deref()))
+            .map(|id| println!("version={}", id.2)),
+        "package" => package::run_cli(&root, a).map(|s| println!("{s}")),
+        "test-package" => test_package::run(&root, a),
+        "test-snippets" => test_snippets::run(&root, a),
+        "test-wasi" => test_wasi::run(&root, a),
+        "test-install" => test_install::run(&root, a),
+        "verify-released-identity" => released_identity::run(&root),
+        other => Err(format!("Unknown xtask subcommand: {other}")),
     };
-
+    let is_test = cmd.starts_with("test-") || cmd == "verify-released-identity";
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("{msg}");
-            ExitCode::from(err_code)
+            ExitCode::from(if is_test { 1 } else { 2 })
         }
     }
 }
