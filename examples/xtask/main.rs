@@ -10,6 +10,7 @@ macro_rules! opt {
     ($e:expr => $f:literal $($t:tt)*) => { match $e { Some(v) => v, None => return Err(format!($f $($t)*)) } };
     ($e:expr => $m:expr) => { match $e { Some(v) => v, None => return Err($m.into()) } };
 }
+mod lint_repo;
 mod package;
 mod released_identity;
 mod test_install;
@@ -22,7 +23,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("Usage: cargo xtask <version|package|test-package|test-snippets|test-wasi|test-install|verify-released-identity> [options]");
+        eprintln!("Usage: cargo xtask <version|package|lint-repo|test-package|test-snippets|test-wasi|test-install|verify-released-identity> [options]");
         return ExitCode::from(2);
     }
     let root = std::env::current_dir().expect("cannot determine current working directory");
@@ -37,6 +38,7 @@ fn main() -> ExitCode {
         "test-wasi" => test_wasi::run(&root, a),
         "test-install" => test_install::run(&root, a),
         "verify-released-identity" => released_identity::run(&root),
+        "lint-repo" => lint_repo::run(&root),
         other => Err(format!("Unknown xtask subcommand: {other}")),
     };
     let is_test = cmd.starts_with("test-") || cmd == "verify-released-identity";
