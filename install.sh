@@ -4,7 +4,7 @@ set -eu
 
 repo=lazysnail1024/zed-argo-workflows
 extension=argo-workflows-lsp
-version=0.0.1-alpha.8
+version=0.0.1
 assets_dir=
 rollback=false
 
