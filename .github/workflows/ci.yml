@@ -122,9 +122,10 @@ jobs:
             '.version == $v and .name == "Argo Workflows" and .schema_version == 1 and .wasm_api_version == "0.7.0" and (.provides | index("language-servers") != null and index("snippets") != null)' \
             "$work/out/manifest.json" >/dev/null
           test -s "$work/out/archive.tar.gz"
-          tar -tzf "$work/out/archive.tar.gz" | grep -Fxq './extension.wasm'
-          tar -tzf "$work/out/archive.tar.gz" | grep -Fxq './extension.toml'
-          tar -tzf "$work/out/archive.tar.gz" | grep -Fxq './snippets/yaml.json'
+          tar -tzf "$work/out/archive.tar.gz" > "$work/entries"
+          grep -Fxq './extension.wasm' "$work/entries"
+          grep -Fxq './extension.toml' "$work/entries"
+          grep -Fxq './snippets/yaml.json' "$work/entries"
       - name: Validate shipped snippets and single-fault control against the pinned native server
         run: ./target/debug/examples/xtask test-snippets --download-pinned --output artifacts/zed/snippet-contract
       - name: Package the exact clean adapter source
