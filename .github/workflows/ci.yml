@@ -36,7 +36,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --target wasm32-wasip2
+        run: rustup toolchain install 1.90 --profile minimal --component rustfmt --target wasm32-wasip2
       - name: Check formatting and actual installer tests
         run: |
           mkdir -p artifacts/zed-rust
@@ -70,7 +70,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --target wasm32-wasip2
+        run: rustup toolchain install 1.90 --profile minimal --target wasm32-wasip2
       - name: Build the standalone WASM component and Rust xtask tools
         run: |
           cargo build --locked --release --target wasm32-wasip2
@@ -90,6 +90,42 @@ jobs:
         run: ./target/debug/examples/xtask lint-repo
       - name: Exercise real package creation, extraction, notices and refusals
         run: ./target/debug/examples/xtask test-package --wasm target/wasm32-wasip2/release/zed_argo_workflows.wasm --output artifacts/zed/package-e2e
+      - name: Validate packaging with official zed-extension CLI
+        env:
+          ADAPTER_VERSION: ${{ steps.version.outputs.version }}
+          ZED_EXTENSION_CLI_SHA: 9ee3c503a4bbbc6b4a0f8a789acca4871d773223
+          ZED_EXTENSION_CLI_SHA256: a6fca5ef11ff23f0ef8b03bd2453270591c9fc6c03700c3c92017e5082ada757
+        run: |
+          set -euo pipefail
+          if [[ ! "$ADAPTER_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Zed Extension Registry requires major.minor.patch without prerelease suffix: $ADAPTER_VERSION" >&2
+            exit 1
+          fi
+          if [ -f .gitattributes ] && grep -q 'filter=lfs' .gitattributes; then
+            echo 'Git LFS is not allowed by Zed Extension Registry' >&2
+            exit 1
+          fi
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          curl -fLsS --retry 3 --connect-timeout 15 --max-time 120 \
+            "https://zed-extension-cli.nyc3.digitaloceanspaces.com/${ZED_EXTENSION_CLI_SHA}/x86_64-unknown-linux-gnu/zed-extension" \
+            -o "$work/zed-extension"
+          printf '%s  %s\n' "$ZED_EXTENSION_CLI_SHA256" "$work/zed-extension" | sha256sum --check
+          chmod +x "$work/zed-extension"
+          mkdir -p "$work/src" "$work/out" "$work/scratch"
+          git archive HEAD | tar -x -C "$work/src"
+          RUSTUP_TOOLCHAIN=1.90 RUST_LOG=info "$work/zed-extension" \
+            --scratch-dir "$work/scratch" \
+            --source-dir "$work/src" \
+            --output-dir "$work/out"
+          jq -e --arg v "$ADAPTER_VERSION" \
+            '.version == $v and .name == "Argo Workflows" and .schema_version == 1 and .wasm_api_version == "0.7.0" and (.provides | index("language-servers") != null and index("snippets") != null)' \
+            "$work/out/manifest.json" >/dev/null
+          test -s "$work/out/archive.tar.gz"
+          tar -tzf "$work/out/archive.tar.gz" > "$work/entries"
+          grep -Fxq './extension.wasm' "$work/entries"
+          grep -Fxq './extension.toml' "$work/entries"
+          grep -Fxq './snippets/yaml.json' "$work/entries"
       - name: Validate shipped snippets and single-fault control against the pinned native server
         run: ./target/debug/examples/xtask test-snippets --download-pinned --output artifacts/zed/snippet-contract
       - name: Package the exact clean adapter source
@@ -128,7 +164,7 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         shell: bash
-        run: rustup toolchain install 1.99.1 --profile minimal
+        run: rustup toolchain install 1.90 --profile minimal
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: zed-argo-workflows-adapter-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}

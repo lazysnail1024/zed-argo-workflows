@@ -1,7 +1,7 @@
 # zed-argo-workflows
 
 [![Zed adapter acceptance](https://github.com/lazysnail1024/zed-argo-workflows/actions/workflows/ci.yml/badge.svg)](https://github.com/lazysnail1024/zed-argo-workflows/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/lazysnail1024/zed-argo-workflows?include_prereleases)](https://github.com/lazysnail1024/zed-argo-workflows/releases)
+[![Release](https://img.shields.io/github/v/release/lazysnail1024/zed-argo-workflows)](https://github.com/lazysnail1024/zed-argo-workflows/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Argo Workflows language support for the [Zed](https://zed.dev) editor.
@@ -54,9 +54,15 @@ workflow.yaml:18:28: WF_DEPENDENCY_MISSING DAG task does not exist: buil
 
 ## Installation
 
-> **Alpha notice:** This extension is distributed as a precompiled manual install while in alpha (not yet in the Zed Extension Registry). No Rust or Go toolchain is required.
+### Zed Extensions
 
-Close Zed, then run one command:
+Open Zed, run **zed: extensions**, search for **Argo Workflows** (`argo-workflows-lsp`), and click **Install**.
+
+On first activation in a project containing Argo Workflows YAML, the extension automatically downloads and SHA-256-verifies the matching platform binary of [`argo-workflows-ls`](https://github.com/lazysnail1024/argo-workflows-lsp/releases) (Linux amd64/arm64, macOS amd64/arm64, Windows amd64). No Rust or Go toolchain is required.
+
+### Manual / Offline Precompiled Install
+
+If you want to install a GitHub Release directly (or offline), close Zed and run one command:
 
 **Linux / macOS:**
 
@@ -70,7 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/lazysnail1024/zed-argo-workflows/ma
 irm https://raw.githubusercontent.com/lazysnail1024/zed-argo-workflows/main/install.ps1 | iex
 ```
 
-Restart Zed and open any project containing Argo Workflows YAML. On first activation, the extension automatically downloads and SHA-256-verifies the matching platform binary of [`argo-workflows-ls`](https://github.com/lazysnail1024/argo-workflows-lsp/releases) (Linux amd64/arm64, macOS amd64/arm64, Windows amd64).
+Restart Zed after installing.
 
 ### Upgrade, Rollback, and Offline Install
 
@@ -154,7 +160,7 @@ For `.argo-workflows-ls.yaml` project configuration, multi-version compatibility
 
 ## Development
 
-Requires Rust matching [`rust-toolchain.toml`](rust-toolchain.toml):
+Requires Rust matching [`rust-toolchain.toml`](rust-toolchain.toml) (pinned to `1.90` to match the [Zed Extension Registry](https://github.com/zed-industries/extensions)):
 
 ```sh
 cargo test --locked
