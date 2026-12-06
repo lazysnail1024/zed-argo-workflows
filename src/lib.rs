@@ -2,6 +2,8 @@
 mod adapter;
 mod distribution;
 mod identity;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod lint_repo_test;
 
 // Release metadata lets the packager reject stale or mismatched WASM bytes.
 #[cfg(target_arch = "wasm32")]
