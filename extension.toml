@@ -24,4 +24,4 @@ kind = "download_file"
 host = "github.com"
 path = ["lazysnail1024", "argo-workflows-lsp", "releases", "download", "**"]
 
-# Adapter 0.0.1 pins the independently released native alpha.7.
+# Adapter 0.0.1 pins the independently released native 0.0.1.
